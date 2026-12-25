@@ -41,6 +41,18 @@ fn parse_chat_stream(
     stream: ByteStream,
     mode: ChatStreamMode,
 ) -> Pin<Box<dyn Stream<Item = Result<StreamEvent>> + Send>> {
+    parse_chat_stream_with_body_limit(
+        stream,
+        mode,
+        llm_protocol_provider::MAX_JSON_PASSTHROUGH_BODY_BYTES,
+    )
+}
+
+fn parse_chat_stream_with_body_limit(
+    stream: ByteStream,
+    mode: ChatStreamMode,
+    max_body_bytes: usize,
+) -> Pin<Box<dyn Stream<Item = Result<StreamEvent>> + Send>> {
     let channel_capacity = match mode {
         ChatStreamMode::Normalized => 100,
         ChatStreamMode::Native { .. } => LARGE_NATIVE_EVENT_CHANNEL_CAPACITY,
@@ -53,6 +65,8 @@ fn parse_chat_stream(
         // with `from_utf8_lossy` would permanently replace such characters
         // with U+FFFD before the next chunk arrives.
         let mut buffer = Vec::new();
+        let mut event_data = String::new();
+        let mut at_stream_start = true;
         let parser_memory =
             keycompute_types::memory::reserve_process_memory(0).expect("zero claim");
         let mut stream = stream;
@@ -71,8 +85,11 @@ fn parse_chat_stream(
             };
             match chunk_result {
                 Ok(chunk) => {
-                    let pending = buffer.len().saturating_add(chunk.len());
-                    if pending > llm_protocol_provider::MAX_JSON_PASSTHROUGH_BODY_BYTES
+                    let pending = buffer
+                        .len()
+                        .saturating_add(event_data.len())
+                        .saturating_add(chunk.len());
+                    if pending > max_body_bytes
                         || parser_memory.grow_to(pending.saturating_mul(6)).is_err()
                     {
                         let _ = tx
@@ -105,7 +122,9 @@ fn parse_chat_stream(
                             }
                         };
 
-                        if !handle_sse_line(&tx, line, mode).await {
+                        if !handle_sse_line(&tx, line, mode, &mut event_data, &mut at_stream_start)
+                            .await
+                        {
                             return;
                         }
                     }
@@ -139,9 +158,26 @@ fn parse_chat_stream(
                 }
             };
             for raw_line in text.split('\n') {
-                if !handle_sse_line(&tx, raw_line.trim_end_matches('\r'), mode).await {
+                if !handle_sse_line(
+                    &tx,
+                    raw_line.trim_end_matches('\r'),
+                    mode,
+                    &mut event_data,
+                    &mut at_stream_start,
+                )
+                .await
+                {
                     return;
                 }
+            }
+        }
+
+        // Flush a complete event without a trailing blank line, but EOF
+        // alone is not a successful stream completion.
+        if !event_data.is_empty() {
+            let data = std::mem::take(&mut event_data);
+            if !dispatch_sse_event(&tx, &data, mode).await {
+                return;
             }
         }
 
@@ -164,12 +200,49 @@ async fn handle_sse_line(
     tx: &mpsc::Sender<Result<StreamEvent>>,
     line: &str,
     mode: ChatStreamMode,
+    event_data: &mut String,
+    at_stream_start: &mut bool,
 ) -> bool {
+    let line = if *at_stream_start {
+        *at_stream_start = false;
+        line.strip_prefix('\u{feff}').unwrap_or(line)
+    } else {
+        line
+    };
+
+    if line.is_empty() {
+        if event_data.is_empty() {
+            return true;
+        }
+        let data = std::mem::take(event_data);
+        return dispatch_sse_event(tx, &data, mode).await;
+    }
+
     let Some(data) = sse::parse_sse_line(line) else {
         return true;
     };
 
-    if sse::is_done_marker(&data) {
+    // Preserve the existing immediate completion behavior for a standalone
+    // `[DONE]` data line, including when the upstream closes without a final
+    // LF or blank-line event delimiter.
+    if event_data.is_empty() && sse::is_done_marker(&data) {
+        let _ = tx.send(Ok(StreamEvent::done())).await;
+        return false;
+    }
+
+    if !event_data.is_empty() {
+        event_data.push('\n');
+    }
+    event_data.push_str(&data);
+    true
+}
+
+async fn dispatch_sse_event(
+    tx: &mpsc::Sender<Result<StreamEvent>>,
+    data: &str,
+    mode: ChatStreamMode,
+) -> bool {
+    if sse::is_done_marker(data) {
         let _ = tx.send(Ok(StreamEvent::done())).await;
         return false;
     }
@@ -191,7 +264,7 @@ async fn handle_sse_line(
         return false;
     }
     // Reserve before Value allocation, and pass ownership through every queue.
-    match parse_openai_event_with_mode(&data, mode) {
+    match parse_openai_event_with_mode(data, mode) {
         Ok(events) => {
             for event in events {
                 let event =
@@ -837,6 +910,191 @@ mod tests {
             parsed.next().await,
             Some(Err(KeyComputeError::ProviderError(message))) if message.contains("[DONE]")
         ));
+    }
+
+    #[tokio::test]
+    async fn assembles_multiline_sse_events_split_across_chunks_normalized() {
+        let source = futures::stream::iter(vec![
+            Ok::<_, KeyComputeError>(bytes::Bytes::from_static(
+                concat!(
+                    ": keepalive\n",
+                    "data: {\n",
+                    "data:   \"id\": \"chatcmpl-multi\",\n",
+                    "data:   \"object\": \"chat.completion.chunk\",\n",
+                )
+                .as_bytes(),
+            )),
+            Ok(bytes::Bytes::from_static(
+                concat!(
+                    "data:   \"choices\": [{\n",
+                    "data:     \"index\": 0,\n",
+                    "data:     \"delta\": {\"content\": \"multi\"},\n",
+                    "data:     \"finish_reason\": null\n",
+                    "data:   }]\n",
+                    "data: }\n",
+                    "\n",
+                )
+                .as_bytes(),
+            )),
+            Ok(bytes::Bytes::from_static(
+                concat!(
+                    "data: {\"choices\":[{\"delta\":{\"content\":\" line\"}}]}\n\n",
+                    "data: [DONE]\n\n",
+                )
+                .as_bytes(),
+            )),
+        ]);
+        let mut parsed = parse_openai_stream(Box::pin(source));
+
+        assert!(matches!(
+            parsed.next().await,
+            Some(Ok(StreamEvent::Delta { content, .. })) if content == "multi"
+        ));
+        assert!(matches!(
+            parsed.next().await,
+            Some(Ok(StreamEvent::Delta { content, .. })) if content == " line"
+        ));
+        assert!(matches!(parsed.next().await, Some(Ok(StreamEvent::Done))));
+        assert!(
+            parsed.next().await.is_none(),
+            "each multiline event must be emitted once with a single Done"
+        );
+    }
+
+    #[tokio::test]
+    async fn assembles_multiline_sse_events_split_across_chunks_native() {
+        let source = || -> ByteStream {
+            Box::pin(futures::stream::iter(vec![
+                Ok::<_, KeyComputeError>(bytes::Bytes::from_static(
+                    concat!(
+                        "data: {\n",
+                        "data:   \"id\": \"chatcmpl-native\",\n",
+                        "data:   \"object\": \"chat.completion.chunk\",\n",
+                        "data:   \"choices\": [{\n",
+                    )
+                    .as_bytes(),
+                )),
+                Ok(bytes::Bytes::from_static(
+                    concat!(
+                        "data:     \"index\": 0,\n",
+                        "data:     \"delta\": {\"content\": \"native\"},\n",
+                        "data:     \"finish_reason\": null\n",
+                        "data:   }]\n",
+                        "data: }\n",
+                        "\n",
+                        "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":4,\"completion_tokens\":2,\"total_tokens\":6}}\n\n",
+                        "data: [DONE]\n\n",
+                    )
+                    .as_bytes(),
+                )),
+            ]))
+        };
+
+        let mut internal = parse_native_openai_chat_stream(source(), false);
+        assert!(matches!(
+            internal.next().await,
+            Some(Ok(StreamEvent::Native {
+                event: NativeStreamEvent::OpenAiChatSse { data, .. }
+            })) if data.pointer("/choices/0/delta/content")
+                .and_then(serde_json::Value::as_str) == Some("native")
+        ));
+        assert!(matches!(
+            internal.next().await,
+            Some(Ok(StreamEvent::Usage {
+                input_tokens: 4,
+                output_tokens: 2
+            }))
+        ));
+        assert!(matches!(internal.next().await, Some(Ok(StreamEvent::Done))));
+        assert!(internal.next().await.is_none());
+
+        let mut forwarded = parse_native_openai_chat_stream(source(), true);
+        assert!(matches!(
+            forwarded.next().await,
+            Some(Ok(StreamEvent::Native {
+                event: NativeStreamEvent::OpenAiChatSse { data, .. }
+            })) if data.pointer("/choices/0/delta/content")
+                .and_then(serde_json::Value::as_str) == Some("native")
+        ));
+        assert!(matches!(
+            forwarded.next().await,
+            Some(Ok(StreamEvent::Native {
+                event: NativeStreamEvent::OpenAiChatSse { data, .. }
+            })) if data.pointer("/usage/prompt_tokens")
+                .and_then(serde_json::Value::as_u64) == Some(4)
+        ));
+        assert!(matches!(
+            forwarded.next().await,
+            Some(Ok(StreamEvent::Usage {
+                input_tokens: 4,
+                output_tokens: 2
+            }))
+        ));
+        assert!(matches!(
+            forwarded.next().await,
+            Some(Ok(StreamEvent::Done))
+        ));
+        assert!(forwarded.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn bounds_aggregated_multiline_event_bytes_across_chunks() {
+        let source = futures::stream::iter(
+            (0..5).map(|_| Ok::<_, KeyComputeError>(bytes::Bytes::from_static(b"data: 12345\n"))),
+        );
+        let mut parsed =
+            parse_chat_stream_with_body_limit(Box::pin(source), ChatStreamMode::Normalized, 32);
+
+        assert!(matches!(
+            parsed.next().await,
+            Some(Err(KeyComputeError::ServiceUnavailable(message)))
+                if message == "process_payload_memory_exhausted"
+        ));
+        assert!(parsed.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn eof_flushes_multiline_event_before_reporting_truncation() {
+        let source =
+            futures::stream::iter(vec![Ok::<_, KeyComputeError>(bytes::Bytes::from_static(
+                concat!(
+                    "data: {\n",
+                    "data:   \"choices\": [{\"delta\": {\"content\": \"tail\"}}]\n",
+                    "data: }",
+                )
+                .as_bytes(),
+            ))]);
+        let mut parsed = parse_openai_stream(Box::pin(source));
+
+        assert!(matches!(
+            parsed.next().await,
+            Some(Ok(StreamEvent::Delta { content, .. })) if content == "tail"
+        ));
+        assert!(matches!(
+            parsed.next().await,
+            Some(Err(KeyComputeError::ProviderError(message))) if message.contains("[DONE]")
+        ));
+        assert!(parsed.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn parses_leading_bom_and_fragmented_crlf_multiline_event() {
+        let source = futures::stream::iter(vec![
+            Ok::<_, KeyComputeError>(bytes::Bytes::from_static(
+                b"\xef\xbb\xbfdata: {\r\ndata:   \"choices\": [{\"delta\": {\"content\": \"crlf\"}}]\r",
+            )),
+            Ok(bytes::Bytes::from_static(
+                b"\ndata: }\r\n\r\ndata: [DONE]\r\n\r\n",
+            )),
+        ]);
+        let mut parsed = parse_openai_stream(Box::pin(source));
+
+        assert!(matches!(
+            parsed.next().await,
+            Some(Ok(StreamEvent::Delta { content, .. })) if content == "crlf"
+        ));
+        assert!(matches!(parsed.next().await, Some(Ok(StreamEvent::Done))));
+        assert!(parsed.next().await.is_none());
     }
 
     #[tokio::test]
